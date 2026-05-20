@@ -1,0 +1,72 @@
+services:
+  # ── PostgreSQL + PostGIS ─────────────────────────────────────────────────
+  db:
+    image: postgis/postgis:15-3.3
+    container_name: voygr_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: voygr
+      POSTGRES_PASSWORD: voygr_secret
+      POSTGRES_DB: voygr_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U voygr -d voygr_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── FastAPI Backend ──────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: DockerFIle
+    container_name: voygr_backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://voygr:voygr_secret@db:5432/voygr_db
+      GROQ_MODEL: llama-3.3-70b-versatile
+      AUTO_RESOLVE_THRESHOLD: "0.85"
+      AMBIGUOUS_LOWER: "0.40"
+      SEARCH_RADIUS_METERS: "50"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app   # live-reload in dev
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # ── Seed job (runs once, exits) ──────────────────────────────────────────
+  seeder:
+    build:
+      context: ./backend
+      dockerfile: DockerFIle
+    container_name: voygr_seeder
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://voygr:voygr_secret@db:5432/voygr_db
+    depends_on:
+      db:
+        condition: service_healthy
+    command: python seed_db.py
+    restart: "no"
+
+  # ── React/Vite Frontend ──────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: DockerFIle
+    container_name: voygr_frontend
+    restart: unless-stopped
+    ports:
+      - "5173:3000"   # host:container (nginx inside serves on 3000)
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:

@@ -1,0 +1,152 @@
+name: CI — Voygr Spatial Resolver
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ────────────────────────────────────────────────────────────────────────
+  # JOB 1 — Lint & static analysis
+  # ────────────────────────────────────────────────────────────────────────
+  backend-lint:
+    name: "🔍 Backend — Lint"
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install deps + ruff
+        run: pip install -r requirements.txt ruff
+
+      - name: Ruff lint check
+        run: ruff check app/ --output-format=github
+
+  # ────────────────────────────────────────────────────────────────────────
+  # JOB 2 — Unit tests (mocked DB — no PostGIS needed)
+  # ────────────────────────────────────────────────────────────────────────
+  backend-unit:
+    name: "🧪 Backend — Unit Tests (mocked)"
+    runs-on: ubuntu-latest
+    needs: backend-lint
+
+    env:
+      DATABASE_URL: postgresql://voygr:voygr_secret@localhost:5432/voygr_db
+      GROQ_API_KEY: ""   # intentionally blank — tests mock DB & skip LLM
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install backend deps + test tools
+        working-directory: backend
+        run: pip install -r requirements.txt httpx pytest pytest-cov
+
+      - name: Run unit tests (no live DB required)
+        working-directory: backend
+        run: pytest tests/test_unit.py -v --tb=short --cov=app --cov-report=term-missing
+
+  # ────────────────────────────────────────────────────────────────────────
+  # JOB 3 — Integration tests (real PostGIS service container)
+  # ────────────────────────────────────────────────────────────────────────
+  backend-integration:
+    name: "🗄️ Backend — Integration Tests (PostGIS)"
+    runs-on: ubuntu-latest
+    needs: backend-unit
+
+    services:
+      postgis:
+        image: postgis/postgis:15-3.3
+        env:
+          POSTGRES_USER: voygr
+          POSTGRES_PASSWORD: voygr_secret
+          POSTGRES_DB: voygr_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U voygr -d voygr_db"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql://voygr:voygr_secret@localhost:5432/voygr_db
+      GROQ_API_KEY: ""   # omitted — ambiguous path gracefully returns no_match
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install backend deps + test tools
+        working-directory: backend
+        run: pip install -r requirements.txt httpx pytest
+
+      - name: Seed the test database
+        working-directory: backend
+        run: python seed_db.py
+
+      - name: Run integration tests (live DB)
+        working-directory: backend
+        run: pytest tests/test_resolve.py -v --tb=short
+
+  # ────────────────────────────────────────────────────────────────────────
+  # JOB 4 — Verify both Dockerfiles build successfully
+  # ────────────────────────────────────────────────────────────────────────
+  docker-build:
+    name: "🐳 Docker — Build Verification"
+    runs-on: ubuntu-latest
+    needs: backend-unit   # run in parallel with integration; don't block on it
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build backend Docker image
+        run: docker build -f backend/DockerFIle -t voygr-backend:ci ./backend
+
+      - name: Build frontend Docker image
+        run: docker build -f frontend/DockerFIle -t voygr-frontend:ci ./frontend
+
+  # ────────────────────────────────────────────────────────────────────────
+  # JOB 5 — Docker Compose smoke test (end-to-end stack)
+  # ────────────────────────────────────────────────────────────────────────
+  docker-smoke:
+    name: "💨 Docker Compose — Stack Smoke Test"
+    runs-on: ubuntu-latest
+    needs: [backend-integration, docker-build]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create minimal .env for CI
+        run: |
+          echo "GROQ_API_KEY=" >> .env
+          echo "GROQ_MODEL=llama-3.3-70b-versatile" >> .env
+
+      - name: Build & start db + backend
+        run: |
+          docker compose up -d db backend
+          sleep 20   # allow PostGIS + FastAPI startup
+
+      - name: Health check — backend API
+        run: curl -sf http://localhost:8000/health | grep '"status":"ok"'
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
